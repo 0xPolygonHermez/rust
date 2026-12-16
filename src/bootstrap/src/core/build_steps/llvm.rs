@@ -275,21 +275,32 @@ pub(crate) fn is_ci_llvm_available_for_target(
     true
 }
 
+/// The `src/llvm-project` paths the ZISK patches touch: the RISC-V backend and its
+/// codegen tests. `apply_llvm_patches` restores them before re-applying the patches.
+const ZISK_LLVM_PATCHED_PATHS: &[&str] = &["llvm/lib/Target/RISCV", "llvm/test/CodeGen/RISCV"];
+
 /// ZISK zkVM: apply the in-tree LLVM patches under `src/llvm-patches/*.patch`
 /// to the `src/llvm-project` submodule before configuring and building LLVM.
 ///
 /// This is how the ZISK toolchain injects its custom RISC-V backend changes
-/// (currently the DMA lowering for memcpy/memset/memcmp) without maintaining a
+/// (the DMA lowering for memcpy/memset/memcmp, and the lowering of atomics in the
+/// single-thread model for subtargets without the A extension) without maintaining a
 /// separate LLVM fork: the patches live in-tree and are re-applied on every
 /// build. `cargo-zisk toolchain build` relies on this — with the
 /// `custom_rust_llvm` feature it deliberately leaves `src/llvm-project`
 /// uninitialised so this function runs against a freshly checked-out submodule.
 ///
-/// The function is idempotent: a patch that is already present is detected via
-/// a reverse dry-run and skipped, so it is safe across incremental builds and
+/// The function is idempotent: when every patch is already present (detected via
+/// a reverse dry-run) nothing is done; otherwise the patched paths are restored
+/// and all patches are re-applied in order. It is safe across incremental builds and
 /// `ZISK_BUILD_DIR` reuse. It is a no-op when `src/llvm-patches` is absent, so
 /// upstream (non-ZISK) checkouts are unaffected.
 pub fn apply_llvm_patches(builder: &Builder<'_>) {
+    // In a dry run git commands are not executed and report success, so every
+    // patch would look applied; patch the tree only for real.
+    if builder.config.dry_run() {
+        return;
+    }
     let patches_dir = builder.src.join("src/llvm-patches");
     if !patches_dir.is_dir() {
         return;
@@ -304,47 +315,44 @@ pub fn apply_llvm_patches(builder: &Builder<'_>) {
         .collect();
     patches.sort();
 
-    for patch in patches {
-        // If a reverse dry-run succeeds the patch is already applied; skip it so
-        // repeated builds don't fail on an already-patched tree.
-        //
-        // Use `run_capture` (not `run`) so this probe does NOT print git's
-        // "error: patch does not apply" output when it fails: failure is the
-        // normal case here (tree pristine or partially patched), and printing it
-        // makes a healthy build look broken in the logs.
-        let already_applied = helpers::git(Some(&llvm_dir))
+    // A patch is applied if its reverse dry-run succeeds. Use `run_capture` (not
+    // `run`) so this probe does NOT print git's "error: patch does not apply" output
+    // when it fails: failure is the normal case here (tree pristine or partially
+    // patched), and printing it makes a healthy build look broken in the logs.
+    let is_applied = |patch: &PathBuf| {
+        helpers::git(Some(&llvm_dir))
             .allow_failure()
             .args(["apply", "--reverse", "--check"])
-            .arg(&patch)
+            .arg(patch)
             .run_capture(builder)
-            .is_success();
-        if already_applied {
+            .is_success()
+    };
+    if patches.iter().all(is_applied) {
+        for patch in &patches {
             println!("ZISK: LLVM patch already applied, skipping: {}", patch.display());
-            continue;
         }
+        return;
+    }
 
-        // The patch is not fully applied. It may still be *partially* applied:
-        // e.g. a previous run applied it and bootstrap then re-synced the
-        // submodule, which resets tracked files but leaves the patch's new
-        // (untracked) files behind. `git apply` would then fail with
-        // "already exists in working directory" plus mismatched hunks. Restore a
-        // pristine RISC-V backend tree so the forward apply is deterministic.
-        // (All ZISK patches touch only `llvm/lib/Target/RISCV`.)
-        helpers::git(Some(&llvm_dir))
-            .allow_failure()
-            .args(["checkout", "--", "llvm/lib/Target/RISCV"])
-            .run(builder);
-        helpers::git(Some(&llvm_dir))
-            .allow_failure()
-            .args(["clean", "-fd", "llvm/lib/Target/RISCV"])
-            .run(builder);
+    // Not every patch is applied. Some may be, either fully (e.g. a patch added to
+    // an already-built tree) or partially (e.g. bootstrap re-synced the submodule,
+    // which resets tracked files but leaves the patches' new, untracked files
+    // behind, so `git apply` would fail with "already exists in working
+    // directory"). Restore the pristine trees the patches touch, once, and then
+    // apply every patch in order: resetting before each patch instead would drop
+    // the patches applied before it.
+    for path in ZISK_LLVM_PATCHED_PATHS {
+        helpers::git(Some(&llvm_dir)).allow_failure().args(["checkout", "--", path]).run(builder);
+        helpers::git(Some(&llvm_dir)).allow_failure().args(["clean", "-fd", path]).run(builder);
+    }
 
+    for patch in &patches {
         // Forward dry-run first so a mismatch is reported clearly instead of
         // leaving the tree half-patched.
         let applies_cleanly = helpers::git(Some(&llvm_dir))
             .allow_failure()
             .args(["apply", "--check"])
-            .arg(&patch)
+            .arg(patch)
             .run(builder);
         if !applies_cleanly {
             eprintln!("ZISK: LLVM patch does not apply cleanly: {}", patch.display());
@@ -358,7 +366,7 @@ pub fn apply_llvm_patches(builder: &Builder<'_>) {
 
         println!("ZISK: applying LLVM patch: {}", patch.display());
         let applied =
-            helpers::git(Some(&llvm_dir)).allow_failure().args(["apply"]).arg(&patch).run(builder);
+            helpers::git(Some(&llvm_dir)).allow_failure().args(["apply"]).arg(patch).run(builder);
         if !applied {
             eprintln!("ZISK: failed to apply LLVM patch: {}", patch.display());
             helpers::exit_process(1);
