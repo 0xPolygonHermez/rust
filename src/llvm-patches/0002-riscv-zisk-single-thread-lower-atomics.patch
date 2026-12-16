@@ -1,0 +1,79 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index 88bc7ae..829e9ea 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -39,6 +39,7 @@
+ #include "llvm/Target/TargetOptions.h"
+ #include "llvm/Transforms/IPO.h"
+ #include "llvm/Transforms/Scalar.h"
++#include "llvm/Transforms/Utils/LowerAtomic.h"
+ #include "llvm/Transforms/Vectorize/LoopIdiomVectorize.h"
+ #include <optional>
+ using namespace llvm;
+@@ -475,7 +476,66 @@ bool RISCVPassConfig::addRegAssignAndRewriteOptimized() {
+   return TargetPassConfig::addRegAssignAndRewriteOptimized();
+ }
+ 
++namespace {
++// ZISK zkVM: in the single-thread model (rustc's `singlethread: true`), lower
++// the atomic operations of every function whose subtarget cannot execute them
++// natively (no Zalrsc, hence no A, and no forced-atomics) to their plain
++// non-atomic equivalents and drop its fences, as the ARM backend does with
++// LowerAtomicPass. Without this, AtomicExpand would turn them into __atomic_*
++// libcalls. The decision is per function, not per module: under LTO a module
++// built with `-C target-feature=+a` still holds functions from libraries
++// compiled without A, which keep their own target-features. Functions with A
++// keep their AMO / LR/SC instructions.
++class RISCVZiskLowerAtomic : public FunctionPass {
++  const RISCVTargetMachine &TM;
++
++public:
++  static char ID;
++  explicit RISCVZiskLowerAtomic(const RISCVTargetMachine &TM)
++      : FunctionPass(ID), TM(TM) {}
++
++  StringRef getPassName() const override {
++    return "RISC-V ZisK single-thread atomic lowering";
++  }
++
++  bool runOnFunction(Function &F) override {
++    // Don't skip optnone functions; atomics still need to be lowered.
++    const RISCVSubtarget &ST = TM.getSubtarget<RISCVSubtarget>(F);
++    if (ST.hasStdExtZalrsc() || ST.hasForcedAtomics())
++      return false;
++    bool Changed = false;
++    for (BasicBlock &BB : F) {
++      for (Instruction &Inst : make_early_inc_range(BB)) {
++        if (auto *FI = dyn_cast<FenceInst>(&Inst)) {
++          FI->eraseFromParent();
++          Changed = true;
++        } else if (auto *CXI = dyn_cast<AtomicCmpXchgInst>(&Inst)) {
++          Changed |= lowerAtomicCmpXchgInst(CXI);
++        } else if (auto *RMWI = dyn_cast<AtomicRMWInst>(&Inst)) {
++          Changed |= lowerAtomicRMWInst(RMWI);
++        } else if (auto *LI = dyn_cast<LoadInst>(&Inst)) {
++          if (LI->isAtomic()) {
++            LI->setAtomic(AtomicOrdering::NotAtomic);
++            Changed = true;
++          }
++        } else if (auto *SI = dyn_cast<StoreInst>(&Inst)) {
++          if (SI->isAtomic()) {
++            SI->setAtomic(AtomicOrdering::NotAtomic);
++            Changed = true;
++          }
++        }
++      }
++    }
++    return Changed;
++  }
++};
++} // end anonymous namespace
++
++char RISCVZiskLowerAtomic::ID = 0;
++
+ void RISCVPassConfig::addIRPasses() {
++  if (TM->Options.ThreadModel == ThreadModel::Single)
++    addPass(new RISCVZiskLowerAtomic(getRISCVTargetMachine()));
+   addPass(createAtomicExpandLegacyPass());
+   addPass(createRISCVZacasABIFixPass());
+ 
