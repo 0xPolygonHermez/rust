@@ -1,0 +1,182 @@
+diff --git a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+index 88bc7ae..829e9ea 100644
+--- a/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
++++ b/llvm/lib/Target/RISCV/RISCVTargetMachine.cpp
+@@ -39,6 +39,7 @@
+ #include "llvm/Target/TargetOptions.h"
+ #include "llvm/Transforms/IPO.h"
+ #include "llvm/Transforms/Scalar.h"
++#include "llvm/Transforms/Utils/LowerAtomic.h"
+ #include "llvm/Transforms/Vectorize/LoopIdiomVectorize.h"
+ #include <optional>
+ using namespace llvm;
+@@ -475,7 +476,66 @@ bool RISCVPassConfig::addRegAssignAndRewriteOptimized() {
+   return TargetPassConfig::addRegAssignAndRewriteOptimized();
+ }
+ 
++namespace {
++// ZISK zkVM: in the single-thread model (rustc's `singlethread: true`), lower
++// the atomic operations of every function whose subtarget cannot execute them
++// natively (no Zalrsc, hence no A, and no forced-atomics) to their plain
++// non-atomic equivalents and drop its fences, as the ARM backend does with
++// LowerAtomicPass. Without this, AtomicExpand would turn them into __atomic_*
++// libcalls. The decision is per function, not per module: under LTO a module
++// built with `-C target-feature=+a` still holds functions from libraries
++// compiled without A, which keep their own target-features. Functions with A
++// keep their AMO / LR/SC instructions.
++class RISCVZiskLowerAtomic : public FunctionPass {
++  const RISCVTargetMachine &TM;
++
++public:
++  static char ID;
++  explicit RISCVZiskLowerAtomic(const RISCVTargetMachine &TM)
++      : FunctionPass(ID), TM(TM) {}
++
++  StringRef getPassName() const override {
++    return "RISC-V ZisK single-thread atomic lowering";
++  }
++
++  bool runOnFunction(Function &F) override {
++    // Don't skip optnone functions; atomics still need to be lowered.
++    const RISCVSubtarget &ST = TM.getSubtarget<RISCVSubtarget>(F);
++    if (ST.hasStdExtZalrsc() || ST.hasForcedAtomics())
++      return false;
++    bool Changed = false;
++    for (BasicBlock &BB : F) {
++      for (Instruction &Inst : make_early_inc_range(BB)) {
++        if (auto *FI = dyn_cast<FenceInst>(&Inst)) {
++          FI->eraseFromParent();
++          Changed = true;
++        } else if (auto *CXI = dyn_cast<AtomicCmpXchgInst>(&Inst)) {
++          Changed |= lowerAtomicCmpXchgInst(CXI);
++        } else if (auto *RMWI = dyn_cast<AtomicRMWInst>(&Inst)) {
++          Changed |= lowerAtomicRMWInst(RMWI);
++        } else if (auto *LI = dyn_cast<LoadInst>(&Inst)) {
++          if (LI->isAtomic()) {
++            LI->setAtomic(AtomicOrdering::NotAtomic);
++            Changed = true;
++          }
++        } else if (auto *SI = dyn_cast<StoreInst>(&Inst)) {
++          if (SI->isAtomic()) {
++            SI->setAtomic(AtomicOrdering::NotAtomic);
++            Changed = true;
++          }
++        }
++      }
++    }
++    return Changed;
++  }
++};
++} // end anonymous namespace
++
++char RISCVZiskLowerAtomic::ID = 0;
++
+ void RISCVPassConfig::addIRPasses() {
++  if (TM->Options.ThreadModel == ThreadModel::Single)
++    addPass(new RISCVZiskLowerAtomic(getRISCVTargetMachine()));
+   addPass(createAtomicExpandLegacyPass());
+   addPass(createRISCVZacasABIFixPass());
+ 
+diff --git a/llvm/test/CodeGen/RISCV/zisk-single-thread-atomics.ll b/llvm/test/CodeGen/RISCV/zisk-single-thread-atomics.ll
+new file mode 100644
+index 0000000..92041b4
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/zisk-single-thread-atomics.ll
+@@ -0,0 +1,97 @@
++; ZISK zkVM: in the single-thread model, atomics of functions whose subtarget has
++; no A extension are lowered to plain loads and stores and fences are dropped
++; (RISCVZiskLowerAtomic); functions with A keep their AMO / LR/SC instructions.
++; The decision is per function, from the function's own subtarget: see
++; @rmw_add_noa and @rmw_add_a. (llc appends -mattr to every function's
++; target-features, so the LTO case of a function without A in a module built
++; with +a is covered by rustc's tests/run-make/riscv-zisk-atomics.)
++; RUN: llc -mtriple=riscv64 -thread-model=single < %s \
++; RUN:   | FileCheck %s --check-prefixes=CHECK,NOA
++; RUN: llc -mtriple=riscv64 -mattr=+a -thread-model=single < %s \
++; RUN:   | FileCheck %s --check-prefixes=CHECK,A
++; Without the single-thread model nothing changes: no A means libcalls.
++; RUN: llc -mtriple=riscv64 -thread-model=posix < %s \
++; RUN:   | FileCheck %s --check-prefix=POSIX
++
++define i64 @rmw_add(ptr %p, i64 %v) nounwind {
++; CHECK-LABEL: rmw_add:
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: ld
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: sd
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; A: amoadd.d.aqrl
++; CHECK: ret
++; POSIX-LABEL: rmw_add:
++; POSIX: call __atomic_fetch_add_8
++  %r = atomicrmw add ptr %p, i64 %v seq_cst
++  ret i64 %r
++}
++
++define i8 @rmw_or_i8(ptr %p, i8 %v) nounwind {
++; CHECK-LABEL: rmw_or_i8:
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: lbu
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: sb
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; A: amoor.w
++; CHECK: ret
++  %r = atomicrmw or ptr %p, i8 %v monotonic
++  ret i8 %r
++}
++
++define i1 @cmpxchg(ptr %p, i64 %old, i64 %new) nounwind {
++; CHECK-LABEL: cmpxchg:
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: ld
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: sd
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; A: lr.d.aq
++; A: sc.d.rl
++; CHECK: ret
++  %r = cmpxchg ptr %p, i64 %old, i64 %new acq_rel acquire
++  %ok = extractvalue { i64, i1 } %r, 1
++  ret i1 %ok
++}
++
++define i64 @load_store_seqcst(ptr %p, i64 %v) nounwind {
++; CHECK-LABEL: load_store_seqcst:
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: ld
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: sd
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; A: fence
++; CHECK: ret
++  %l = load atomic i64, ptr %p seq_cst, align 8
++  store atomic i64 %v, ptr %p seq_cst, align 8
++  fence seq_cst
++  ret i64 %l
++}
++
++; Per-function subtarget, module without A; the function has no A, so it is lowered.
++define i64 @rmw_add_noa(ptr %p, i64 %v) nounwind #0 {
++; NOA-LABEL: rmw_add_noa:
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: ld
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: sd
++; NOA-NOT: {{[[:space:]](amo|lr\.|sc\.|fence|call)}}
++; NOA: ret
++  %r = atomicrmw add ptr %p, i64 %v seq_cst
++  ret i64 %r
++}
++
++; Per-function subtarget, module without A; the function has A, so it keeps its AMO.
++define i64 @rmw_add_a(ptr %p, i64 %v) nounwind #1 {
++; NOA-LABEL: rmw_add_a:
++; NOA: amoadd.d.aqrl
++; NOA: ret
++  %r = atomicrmw add ptr %p, i64 %v seq_cst
++  ret i64 %r
++}
++
++attributes #0 = { "target-features"="+m" }
++attributes #1 = { "target-features"="+m,+a" }

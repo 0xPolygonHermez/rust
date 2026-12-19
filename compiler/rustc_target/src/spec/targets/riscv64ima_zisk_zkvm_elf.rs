@@ -22,8 +22,12 @@ pub(crate) fn target() -> Target {
             linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
             linker: Some("rust-lld".into()),
             cpu: "generic-rv64".into(),
+            // No `+a`: the guest is single-threaded (`singlethread` below), so
+            // LLVM lowers every atomic to a plain load/op/store and drops fences
+            // (src/llvm-patches/0002-riscv-zisk-single-thread-lower-atomics.patch).
+            // `-C target-feature=+a` brings back the AMO / LR/SC instructions.
             max_atomic_width: Some(64),
-            features: "+m,+a,+zba,+zbb,+zbs,+zbkb,+zisk-dma".into(),
+            features: "+m,+zba,+zbb,+zbs,+zbkb,+zisk-dma".into(),
             llvm_abiname: LlvmAbi::Lp64,
             panic_strategy: PanicStrategy::Abort,
             relocation_model: RelocModel::Static,
